@@ -1,28 +1,80 @@
 ---
-  - include_tasks: use/__detect_node_path.yml
+# sa-pm2 — the payload. Legacy flow kept, hardened:
+#   1. detect node/npm location (nvm vs system) — use/__detect_node_path.yml
+#   2. npm install -g pm2 (pinned default, idempotent module)
+#   3. pm2 startup <init> -u <user> --hp <home>  (systemd unit pm2-<user>,
+#      ExecStart runs `pm2 resurrect` as the user) — guarded by the unit file
+#      (legacy re-ran unconditionally, reporting changed every pass)
+#   4. pm2 save (initial ~/.pm2/dump.pm2 so first boot resurrects cleanly) —
+#      guarded by dump.pm2 (legacy ran unconditionally, and with a broken
+#      become: "{{ deploy_user }}" that actually escalated as root)
+- name: PM2 | Resolve deploy user home via passwd
+  ansible.builtin.getent:
+    database: passwd
+    key: "{{ deploy_user }}"
 
-  - name: PM2 | install package
-    npm:  name=pm2  global=yes version="{{ pm2_version | default(omit) }}"
-    become: "{{ npm_is_global }}"
-    environment:
-      PATH: "{{ npm_path_detected }}:{{ ansible_env.PATH }}"       # can be different depending on nvm version
+- name: PM2 | Set deploy user home fact
+  ansible.builtin.set_fact:
+    deploy_user_home: "{{ getent_passwd[deploy_user].4 }}"
 
-  - debug: msg="sudo env PATH={{ npm_path_detected }}:{{ ansible_env.PATH }} pm2 startup {{ pm2_startup | default(ansible_service_mgr.lower()) }} -u {{ deploy_user }} --hp /home/{{ deploy_user }}"
+- name: PM2 | Detect node/npm location
+  ansible.builtin.include_tasks: use/__detect_node_path.yml
 
-  - name: PM2 | initialize startup script
-    shell: pm2 startup {{ pm2_startup | default(ansible_service_mgr.lower()) }} -u {{ deploy_user }} --hp /home/{{ deploy_user }}
-    become: yes
-    environment:
-      PATH: "{{ npm_path_detected }}:{{ ansible_env.PATH }}"       # can be different depending on nvm version
-    when: docker_test is not defined
-    tags:
-      - skip_ansible_lint
+- name: PM2 | Install pm2 via npm (global, {{ pm2_version | default('latest') }})
+  community.general.npm:
+    name: pm2
+    global: true
+    state: present
+    version: "{{ pm2_version | default(omit) }}"
+  become: true
+  # system prefix install needs root; nvm-local npm must run as its owner
+  # (legacy become: "{{ npm_is_global }}" was a string-as-bool bug)
+  become_user: "{{ omit if npm_is_global | bool else deploy_user }}"
+  environment:
+    PATH: "{{ npm_path_detected }}:{{ ansible_env.PATH }}"
 
-  - name: PM2 | generate initial .pm2/dump.pm2 to prevent error on reboot
-    shell: pm2 save
-    become: "{{ deploy_user }}"
-    ignore_errors: true
-    environment:
-      PATH: "{{ npm_path_detected }}:{{ ansible_env.PATH }}"       # can be different depending on nvm version
-    tags:
-      - skip_ansible_lint
+# pm2 startup probes the init system and writes /etc/systemd/system/pm2-<user>.service
+# + enables it. Skipped in docker scenarios by convention (docker_test) — the
+# default-scenario verify proves the unit end-to-end (restart -> resurrect).
+- name: PM2 | Resolve startup artifact path per init system (idempotence guard)
+  ansible.builtin.set_fact:
+    pm2_startup_artifact: "{{ '/etc/systemd/system/pm2-' ~ deploy_user ~ '.service' if ansible_service_mgr == 'systemd' else '/etc/init.d/pm2' }}"
+
+- name: PM2 | Initialize startup script ({{ pm2_startup_artifact }})
+  ansible.builtin.command:
+    cmd: >-
+      pm2 startup {{ pm2_startup }} -u {{ deploy_user }}
+      --hp {{ deploy_user_home }}
+    creates: "{{ pm2_startup_artifact }}"
+  become: true
+  environment:
+    PATH: "{{ npm_path_detected }}:{{ ansible_env.PATH }}"
+  when: docker_test is not defined
+
+- name: PM2 | Drop stale PIDFile from the generated unit (pm2 7 compatibility)
+  ansible.builtin.lineinfile:
+    path: "/etc/systemd/system/pm2-{{ deploy_user }}.service"
+    regexp: '^PIDFile='
+    state: absent
+  become: true
+  when: docker_test is not defined and ansible_service_mgr == 'systemd'
+
+# pm2 7's daemon no longer writes ~/.pm2/pm2.pid, but `pm2 startup` still
+# generates Type=forking + PIDFile — systemd then fails the fork-protocol
+# handshake ("Can't open PID file … Failed with result 'protocol'") on every
+# start/restart. The lineinfile above lets systemd resolve the daemonized
+# main PID itself; verified by the service-restart step in molecule verify.
+- name: PM2 | Reload systemd after unit fixup
+  ansible.builtin.systemd:
+    daemon_reload: true
+  become: true
+  when: docker_test is not defined and ansible_service_mgr == 'systemd'
+
+- name: PM2 | Generate initial .pm2/dump.pm2 to prevent error on reboot
+  ansible.builtin.command:
+    cmd: pm2 save
+    creates: "{{ deploy_user_home }}/.pm2/dump.pm2"
+  become: true
+  become_user: "{{ deploy_user }}"
+  environment:
+    PATH: "{{ npm_path_detected }}:{{ ansible_env.PATH }}"

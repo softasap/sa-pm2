@@ -1,0 +1,12 @@
+# {{ ansible_managed }}
+# NodeSource Node.js major-family repo — mirrors the repo block written by
+# the official https://rpm.nodesource.com/setup_{{ nodejs_family }} script
+# (N|Solid repo is a separate NodeSource product and is not provisioned here).
+[nodesource-nodejs]
+name=Node.js Packages for Linux RPM based distros - {{ ansible_architecture }}
+baseurl=https://rpm.nodesource.com/pub_{{ nodejs_family }}/nodistro/nodejs/{{ ansible_architecture }}
+priority=9
+enabled=1
+gpgcheck=1
+gpgkey=https://rpm.nodesource.com/gpgkey/ns-operations-public.key
+module_hotfixes=1

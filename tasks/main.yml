@@ -1,9 +1,17 @@
 ---
-# tasks file for sa-pm2
-  - include_tasks: tasks_nodejs.yml
-    when: option_install_nodejs and option_nodejs_install_with_apt
+# sa-pm2 — PM2 process manager (npm global) + boot wiring for node apps.
+# Legacy include_tasks layout preserved (analyzed and upgraded, not eliminated):
+#   tasks_nodejs.yml — optional Node.js provisioning (NodeSource repos /
+#     Alpine main packages), gated by option_install_nodejs
+#   tasks_nvm.yml    — optional Node.js provisioning via nvm (per-user)
+#   tasks_pm2.yml    — the pm2 payload itself
+- name: NodeJS | Include NodeSource/distro provisioning tasks
+  ansible.builtin.include_tasks: tasks_nodejs.yml
+  when: option_install_nodejs and option_nodejs_install_with_apt
 
-  - include_tasks: tasks_nvm.yml
-    when: option_install_nodejs and option_nodejs_install_with_nvm
+- name: NVM | Include nvm provisioning tasks
+  ansible.builtin.include_tasks: tasks_nvm.yml
+  when: option_install_nodejs and option_nodejs_install_with_nvm
 
-  - include_tasks: tasks_pm2.yml
+- name: PM2 | Include pm2 tasks
+  ansible.builtin.include_tasks: tasks_pm2.yml

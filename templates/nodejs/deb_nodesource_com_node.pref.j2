@@ -1,5 +1,8 @@
 # {{ ansible_managed }}
-
-Package: *
-Pin: release o=Node Source
-Pin-Priority: 500
+# Prefer NodeSource over distro nodejs/nsolid packages
+# (origin pin — the legacy 'release o=Node Source' origin no longer
+# exists in the modern nodistro suite; current NodeSource setup
+# scripts pin by origin the same way).
+Package: nodejs nsolid
+Pin: origin deb.nodesource.com
+Pin-Priority: 600
