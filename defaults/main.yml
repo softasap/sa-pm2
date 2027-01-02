@@ -1,22 +1,39 @@
 ---
-# defaults file for sa-pm2
+# sa-pm2 — PM2 production process manager for Node.js apps, installed via
+# npm and wired for boot (pm2 startup unit + pm2 save / resurrect).
+#
+# Interface (preserved from the legacy role):
+#   deploy_user   — user whose pm2 daemon manages the apps
+#                   (defaults to the connecting ansible user)
+#   pm2_startup   — init system passed to `pm2 startup`
+#                   (defaults to the detected service manager)
+#   option_install_nodejs + option_nodejs_install_with_apt /
+#   option_nodejs_install_with_nvm — provision Node.js first (off by
+#                   default: point the role at a host that already has
+#                   node+npm, typically the sa-node / sa-node-nvm roles)
+#   nodejs_version, nvm_version — see tasks_nodejs.yml / tasks_nvm.yml
+#   option_install_default_packages — install nodejs_global_packages tools
+#
+# Version policy: pm2_version is PINNED (upstream npm releases float fast;
+# a pin keeps converge deterministic and the verify asserts the exact
+# installed version). Legacy default was unpinned (npm latest at install
+# time — 2.x/3.x era). Set pm2_version: "" to float to npm latest.
+root_dir: "{{ role_path }}"
+role_dir: "{{ role_path }}"
 
+deploy_user: "{{ ansible_user_id }}"
 
-  root_dir: "{{ role_path }}"
-  role_dir: "{{ role_path }}"
+pm2_startup: "{{ ansible_service_mgr | lower }}"
+pm2_version: "7.1.4" # current npm upstream latest, verified live 2026-12-30 (bumped from legacy implicit 2.x/3.x era)
 
-  deploy_user: "{{ansible_user_id}}"
+option_install_nodejs: false
+option_nodejs_install_with_nvm: false
+option_nodejs_install_with_apt: true
+nodejs_version: "26.x" # NodeSource recommended LTS ("Lithium"); bumped from legacy default 8.x (EOL 2019)
+nodejs_supported_majors: [18, 20, 22, 24, 26]
+option_install_default_packages: false
+nodejs_global_packages:
+  - gulp
+  - grunt-cli
 
-  pm2_startup: "{{ansible_service_mgr | lower}}"
-
-
-
-  option_install_nodejs: false
-  option_nodejs_install_with_nvm: false
-  option_nodejs_install_with_apt: true
-  option_nodejs_link_globally: false
-  option_integrate_w_bash: false
-  option_integrate_w_zsh: false
-  nodejs_version: "8.x" # 0.10 0.12 4.x 5.x
-
-  nvm_version: 0.31.1
+nvm_version: "0.42.0" # current nvm upstream release (bumped from legacy 0.31.1)

@@ -1,68 +1,43 @@
 ---
-  # params
-  #  deploy_user - user for whom to detect node
-  #  deploy_user_nvm_path - provide hint on nvm path, if location is unusual
+# sa-pm2 — detect node/npm location for the deploy user (system vs nvm).
+# Legacy detection logic preserved; fixed the string-as-bool
+# `become: "{{ deploy_user }}"` bugs (now become: true + become_user).
+# Sets: npm_path_detected (dirname of npm), npm_is_global (false when npm
+# resolves into an .nvm tree).
+- name: PM2 | Detect node location source file
+  ansible.builtin.shell: |
+    if [[ -f {{ deploy_user_home }}/.nvm/nvm.sh ]]; then echo {{ deploy_user_home }}/.nvm/nvm.sh;
+    elif [[ -f {{ deploy_user_home }}/.profile ]]; then echo {{ deploy_user_home }}/.profile;
+    elif [[ -f {{ deploy_user_home }}/.bashrc ]]; then echo {{ deploy_user_home }}/.bashrc;
+    else echo "";
+    fi
+  become: true
+  become_user: "{{ deploy_user }}"
+  changed_when: false
+  args:
+    executable: /bin/bash
+  register: nvm_detect_raw
 
-  - name: set initial fact about npm_source_prefix
-    set_fact:
-      npm_source_prefix: ""
-      npm_is_global: true
+- name: PM2 | Set source prefix fact (non-empty only for nvm setups)
+  ansible.builtin.set_fact:
+    npm_source_prefix: "source {{ nvm_detect_raw.stdout }} &&"
+  when: nvm_detect_raw.stdout != ""
 
-  - name: USE | Detect Node Location overrides
-    shell: |
-      if [[ -f {{ deploy_user_nvm_path | default('') }}/.nvm/nvm.sh ]]; then echo {{ deploy_user_nvm_path | default('') }}/.nvm/nvm.sh;
-      elif [[ -f /home/{{ deploy_user }}/.nvm/nvm.sh ]]; then echo /home/{{ deploy_user }}/.nvm/nvm.sh;
-      elif [[ -f /{{ deploy_user }}/.nvm/nvm.sh ]]; then echo /{{ deploy_user }}/.nvm/nvm.sh;
-      elif [[ -f /home/{{ deploy_user }}/.profile ]]; then echo /home/{{ deploy_user }}/.profile;
-      elif [[ -f /{{ deploy_user }}/.profile ]]; then echo /{{ deploy_user }}/.profile;
-      elif [[ -f /home/{{ deploy_user }}/.bashrc ]]; then echo /home/{{ deploy_user }}/.bashrc;
-      elif [[ -f /{{ deploy_user }}/.bashrc ]]; then echo /{{ deploy_user }}/.bashrc;
-      else echo "";
-      fi
-    become: yes
-    become_user: "{{ deploy_user }}"
-    changed_when: false
-    args:
-      executable: /bin/bash
-    register: nvm_detect_raw
+- name: PM2 | Detect npm directory
+  ansible.builtin.shell: '{{ npm_source_prefix | default("") }} dirname "`which npm`"'
+  changed_when: false
+  failed_when: false
+  args:
+    executable: /bin/bash
+  become: true
+  become_user: "{{ deploy_user }}"
+  register: npm_path_detected_raw
 
-  - debug: var="nvm_detect_raw"
+- name: PM2 | Set detected npm facts (fallback to /usr/bin when npm not on the user PATH)
+  ansible.builtin.set_fact:
+    npm_path_detected: "{{ (npm_path_detected_raw.stdout | trim) if not npm_path_detected_raw is failed and (npm_path_detected_raw.stdout | trim | length) > 0 else '/usr/bin' }}"
+    npm_is_global: "{{ (npm_path_detected_raw.stdout.find('.nvm') == -1) if not npm_path_detected_raw is failed else true }}"
 
-  - name: set discovered fact about npm_source_prefix
-    set_fact:
-      npm_source_prefix: "source {{ nvm_detect_raw.stdout }} &&"
-    when: nvm_detect_raw.stdout != ""
-
-
-  - debug: var="npm_source_prefix"
-
-  - name: NODE LOCATION | Detect npm
-    shell: '{{ npm_source_prefix }} dirname "`which npm`"'
-    changed_when: false
-    args:
-       executable: /bin/bash
-    register: npm_path_detected_raw
-    ignore_errors: true
-    become: "{{ deploy_user }}"
-    tags:
-      - skip_ansible_lint
-
-#  - debug: var="npm_path_detected_raw"
-
-  - name: Set detected facts
-    set_fact:
-      npm_path_detected: "{{ npm_path_detected_raw.stdout }}"
-      npm_is_global: "{{ npm_path_detected_raw.stdout.find('.nvm') == -1 }}"
-    when: not npm_path_detected_raw is failed
-
-  - debug: msg="{{ npm_path_detected_raw }} thus npm global is {{ npm_is_global }}"
-    when: not npm_path_detected_raw is failed
-
-# Usage example:
-#    - name: Install ember-cli
-#    npm: name=ember-cli state=present version="{{node.ember.version}}" global=yes executable="{{npm_path_detected}}/npm"
-#    become: "{{npm_is_global}}"
-#    environment:
-#      PATH: "{{npm_path_detected}}:{{ ansible_env.PATH }}"       # can be different depending on nvm version
-#    tags:
-#      - create
+- name: PM2 | Report detected npm location
+  ansible.builtin.debug:
+    msg: "npm path {{ npm_path_detected }}, global install: {{ npm_is_global }}"

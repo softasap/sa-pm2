@@ -1,80 +1,98 @@
 ---
-  - name: NVM | Check if nvm is present
-    command: test -s ~/.nvm/nvm.sh
-    ignore_errors: yes
-    changed_when: False
-    register: nvm_present
-    tags:
-      - nodejs
+# sa-pm2 — optional per-user Node.js via nvm. Legacy logic kept and upgraded:
+#   - nvm 0.31.1 (2018) -> 0.42.0 (current upstream release)
+#   - home resolved via passwd (legacy "~" checked the INVOKING user's home,
+#     silently skipping detection under become)
+#   - nvm 0.42 prints "is already installed." on stderr — idempotence guard
+#     matches stdout+stderr (legacy stdout-only match always reported changed)
+#   - default alias: legacy grepped a hardcoded version string; modern nvm
+#     resolves family pins ("26.x") like "26"
+- name: NVM | Resolve deploy user home via passwd
+  ansible.builtin.getent:
+    database: passwd
+    key: "{{ deploy_user }}"
 
-  - name: NVM | Install dependencies
-    package:
-      name:
-        - curl
-        - git
-    become: true
-    when: nvm_present is failed
-    tags:
-      - nvm
+- name: NVM | Set deploy user home fact
+  ansible.builtin.set_fact:
+    deploy_user_home: "{{ getent_passwd[deploy_user].4 }}"
 
-  - name: NVM | Install OS specific dependencies
-    package:
-     name:
-        - build-essential
-        - libssl-dev
-     update_cache: yes
-    become: true
-    when: nvm_present is failed and ansible_os_family == "Debian"
-    tags:
-      - nvm
+- name: NVM | Check if nvm is present
+  ansible.builtin.command: test -s {{ deploy_user_home }}/.nvm/nvm.sh
+  changed_when: false
+  failed_when: false
+  become: true
+  become_user: "{{ deploy_user }}"
+  register: nvm_present
 
-  - name: NVM | Install nvm {{ nvm_version }}
-    become: yes
-    become_user: "{{ deploy_user }}"
-    git: repo=https://github.com/creationix/nvm.git dest=~/.nvm version=v{{ nvm_version }}
-    when: nvm_present is failed
-    tags:
-      - nvm
+- name: NVM | Install dependencies
+  ansible.builtin.package:
+    name:
+      - curl
+      - git
+    state: present
+  become: true
+  when: nvm_present is failed
 
-  - name: NVM | Source nvm into ~/.profile
-    become: yes
-    become_user: "{{ deploy_user }}"
-    lineinfile: dest=~/.profile line="source ~/.nvm/nvm.sh"  create=yes
-    when: nvm_present is failed
-    tags:
-      - nvm
+- name: NVM | Install OS specific dependencies (Debian family)
+  ansible.builtin.package:
+    name:
+      - build-essential
+      - libssl-dev
+    state: present
+    update_cache: true
+    cache_valid_time: 86400
+  become: true
+  when: nvm_present is failed and ansible_os_family == "Debian"
 
-  - name: NVM | Install {{ nodejs_version }} with nvm
-    shell: source ~/.profile && nvm install {{ nodejs_version }}
-    args:
-      executable: /bin/bash
-    become: yes
-    become_user: "{{ deploy_user }}"
-    register: node_install_result
-    when: option_nodejs_install_with_nvm
-    changed_when: "'is already installed.' not in node_install_result.stdout"
-    tags:
-      - nvm
+- name: NVM | Install nvm {{ nvm_version }}
+  ansible.builtin.git:
+    repo: https://github.com/creationix/nvm.git
+    dest: "{{ deploy_user_home }}/.nvm"
+    version: v{{ nvm_version }}
+  become: true
+  become_user: "{{ deploy_user }}"
+  when: nvm_present is failed
 
-  - name: NVM | Upgrade default node version to {{ nodejs_version }}, if needed (1/2)
-    shell: source ~/.profile && nvm ls | grep -e 'default -> {{ nodejs_version }}'
-    args:
-      executable: /bin/bash
-    become: yes
-    become_user: "{{ deploy_user }}"
-    register: default_nodejs_version_ok
-    changed_when: False
-    ignore_errors: True
-    when: option_nodejs_install_with_nvm
-    tags:
-      - nvm
+- name: NVM | Source nvm into ~/.profile
+  ansible.builtin.lineinfile:
+    dest: "{{ deploy_user_home }}/.profile"
+    line: "source ~/.nvm/nvm.sh"
+    create: true
+    mode: "0644"
+  become: true
+  become_user: "{{ deploy_user }}"
+  when: nvm_present is failed
 
-  - name: NVM | Upgrade default node version to {{ nodejs_version }}, if needed (2/2)
-    shell: source ~/.profile && nvm alias default {{ nodejs_version }}
-    args:
-      executable: /bin/bash
-    become: yes
-    become_user: "{{ deploy_user }}"
-    when: option_nodejs_install_with_nvm and default_nodejs_version_ok is failed
-    tags:
-      - nvm
+- name: NVM | Resolve node version for nvm (family pins like "26.x" -> "26")
+  ansible.builtin.set_fact:
+    nvm_node_version: "{{ nodejs_version | regex_replace('\\.x$', '') }}"
+
+- name: NVM | Install node with nvm ({{ nvm_node_version }})
+  ansible.builtin.shell: source ~/.profile && nvm install {{ nvm_node_version }}
+  args:
+    executable: /bin/bash
+  changed_when: "'is already installed.' not in (node_install_result.stdout ~ node_install_result.stderr)"
+  become: true
+  become_user: "{{ deploy_user }}"
+  register: node_install_result
+  when: option_nodejs_install_with_nvm
+
+- name: NVM | Check default node alias points at {{ nvm_node_version }}
+  ansible.builtin.shell: set -o pipefail && source ~/.profile && nvm alias default | grep -e '-> {{ nvm_node_version }}'
+  args:
+    executable: /bin/bash
+  changed_when: false
+  failed_when: false
+  become: true
+  become_user: "{{ deploy_user }}"
+  register: default_nodejs_version_ok
+  when: option_nodejs_install_with_nvm
+
+- name: NVM | Set default node alias to {{ nvm_node_version }}
+  ansible.builtin.shell: source ~/.profile && nvm alias default {{ nvm_node_version }}
+  args:
+    executable: /bin/bash
+  changed_when: true
+  become: true
+  become_user: "{{ deploy_user }}"
+  when: option_nodejs_install_with_nvm and default_nodejs_version_ok is failed

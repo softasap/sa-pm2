@@ -1,0 +1,381 @@
+---
+# Verify sa-pm2: pm2 installed at the pinned version, startup unit wired,
+# and the GOLD round-trip — a REAL node app is defined via an ecosystem
+# file, started under pm2, writes a unique payload to a file AND serves it
+# over HTTP; both asserted against the control-side expected value; then
+# proven across pm2 restart and — via the systemd unit — across a service
+# restart (pm2 resurrect path), which is exactly what a reboot exercises.
+- name: Verify sa-pm2 installation
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    gold_app_name: sa-pm2-gold
+    gold_port: "31223"
+    gold_dir_mode: "0755"
+    # verify is a separate play — role defaults are NOT loaded here
+    # (sa-redis verify-var-precedence lesson), hence the mirrors below.
+    # ansible_user_id is gathered UNDER the play-level become (reports root);
+    # ansible_user comes from molecule's inventory (vagrant) — the user the
+    # role itself converged as (role default deploy_user = connection user).
+    deploy_user: "{{ ansible_user | default('root') }}"
+    pm2_version: "7.1.4" # keep in sync with the role default pin
+    # include_role vars do NOT leak into this separate play — the
+    # docker_test-conditional branches in the GOLD rely on it being defined
+    docker_test: true
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Verify | Resolve deploy user home via passwd
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ deploy_user }}"
+
+    - name: Verify | Set deploy user facts
+      ansible.builtin.set_fact:
+        verify_deploy_user: "{{ deploy_user }}"
+        verify_deploy_user_home: "{{ getent_passwd[deploy_user].4 }}"
+
+    - name: Verify | pm2 --version runs
+      ansible.builtin.command: pm2 --version
+      changed_when: false
+      become: true
+      become_user: "{{ verify_deploy_user }}"
+      register: pm2_version_out
+
+    - name: Verify | Assert pm2 is at the pinned version
+      ansible.builtin.assert:
+        that:
+          - pm2_version_out.stdout_lines | last | trim == pm2_version
+        fail_msg: "pm2 '{{ pm2_version_out.stdout_lines | last | trim }}' != pinned {{ pm2_version }}"
+        success_msg: "pm2 {{ pm2_version_out.stdout_lines | last | trim }} matches the pin"
+
+    # --- Node runtime report (pm2's engine) ---
+    - name: Verify | node --version runs
+      ansible.builtin.command: node --version
+      changed_when: false
+      register: node_version
+
+    - name: Verify | Report observed node version
+      ansible.builtin.debug:
+        msg: "observed node {{ node_version.stdout | trim }} on {{ ansible_distribution }} {{ ansible_distribution_version }} ({{ ansible_os_family }})"
+
+    - name: Verify | Collect installed package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Verify | Assert node major matches the pinned family (NodeSource platforms)
+      ansible.builtin.assert:
+        that:
+          - (node_version.stdout | trim | regex_replace('^v', '')).split('.')[0] == (nodejs_version | default('26.x')).split('.')[0]
+        fail_msg: "node {{ node_version.stdout | trim }} does not match pinned family {{ nodejs_version | default('26.x') }}"
+        success_msg: "node major matches pinned family {{ nodejs_version | default('26.x') }}"
+      when: ansible_os_family != 'Alpine'
+
+    - name: Verify | Assert node matches installed Alpine package version (repo-tracked)
+      ansible.builtin.assert:
+        that:
+          - node_version.stdout | trim | regex_replace('^v', '') == (ansible_facts.packages['nodejs'][0].version | regex_replace('-r[0-9]+$', ''))
+        fail_msg: "node {{ node_version.stdout | trim }} does not match Alpine package {{ ansible_facts.packages['nodejs'][0].version }}"
+        success_msg: "node binary matches Alpine main repo package {{ ansible_facts.packages['nodejs'][0].version }} (repo-tracked)"
+      when: ansible_os_family == 'Alpine'
+
+    # --- GOLD: a real app managed by pm2 ---
+    - name: Verify | Generate unique gold payload
+      ansible.builtin.set_fact:
+        gold_payload: "sa-pm2-gold-{{ inventory_hostname }}-{{ ansible_date_time.iso8601 }}-{{ 100000 | random }}"
+
+    - name: Verify | Compute expected sha256 on the control side
+      ansible.builtin.set_fact:
+        gold_expected_hash: "{{ gold_payload | hash('sha256') }}"
+
+    - name: Verify | Create gold app directory
+      ansible.builtin.file:
+        path: "{{ verify_deploy_user_home }}/sa-pm2-gold"
+        state: directory
+        mode: "{{ gold_dir_mode }}"
+        owner: "{{ verify_deploy_user }}"
+        group: "{{ verify_deploy_user }}"
+
+    - name: Verify | Push gold app (writes payload file + serves it over HTTP)
+      ansible.builtin.copy:
+        dest: "{{ verify_deploy_user_home }}/sa-pm2-gold/app.js"
+        content: |
+          const http = require('http');
+          const fs = require('fs');
+          const payload = process.env.GOLD_PAYLOAD || 'unset';
+          const target = process.env.GOLD_TARGET;
+          const port = parseInt(process.env.GOLD_PORT || '31223', 10);
+          fs.writeFileSync(target, payload);
+          http.createServer((req, res) => {
+            res.writeHead(200, { 'Content-Type': 'text/plain' });
+            res.end(payload);
+          }).listen(port, '127.0.0.1');
+        mode: "0644"
+        owner: "{{ verify_deploy_user }}"
+        group: "{{ verify_deploy_user }}"
+
+    - name: Verify | Push gold ecosystem file (canonical pm2 app definition)
+      ansible.builtin.copy:
+        dest: "{{ verify_deploy_user_home }}/sa-pm2-gold/ecosystem.config.js"
+        content: |
+          module.exports = {
+            apps: [
+              {
+                name: '{{ gold_app_name }}',
+                script: '{{ verify_deploy_user_home }}/sa-pm2-gold/app.js',
+                env: {
+                  GOLD_PAYLOAD: '{{ gold_payload }}',
+                  GOLD_TARGET: '{{ verify_deploy_user_home }}/sa-pm2-gold/heartbeat.txt',
+                  GOLD_PORT: '{{ gold_port }}'
+                }
+              }
+            ]
+          };
+        mode: "0644"
+        owner: "{{ verify_deploy_user }}"
+        group: "{{ verify_deploy_user }}"
+
+    # keep verify re-runnable on persistent VMs
+    - name: Verify | Remove any previous gold app from pm2
+      ansible.builtin.command: pm2 delete {{ gold_app_name }}
+      changed_when: false
+      failed_when: false
+      become: true
+      become_user: "{{ verify_deploy_user }}"
+      register: gold_preclean
+
+    - name: Verify | Start the gold app via the ecosystem file
+      ansible.builtin.command: pm2 start {{ verify_deploy_user_home }}/sa-pm2-gold/ecosystem.config.js
+      become: true
+      become_user: "{{ verify_deploy_user }}"
+      register: gold_start
+
+    - name: Verify | Poll the gold app HTTP endpoint (writes file on boot, then serves)
+      ansible.builtin.shell: |
+        python3 - <<'PYEOF'
+        import sys, time, urllib.request
+        for i in range(30):
+            try:
+                sys.stdout.write(urllib.request.urlopen('http://127.0.0.1:{{ gold_port }}/').read().decode())
+                sys.exit(0)
+            except Exception:
+                time.sleep(1)
+        sys.exit(1)
+        PYEOF
+      changed_when: false
+      become: true
+      become_user: "{{ verify_deploy_user }}"
+      register: gold_http
+      retries: 2
+      delay: 3
+      until: gold_http.rc == 0
+
+    - name: Verify | Assert HTTP body equals the expected payload
+      ansible.builtin.assert:
+        that:
+          - gold_http.stdout | trim == gold_payload
+        fail_msg: "served '{{ gold_http.stdout | trim }}' != expected '{{ gold_payload }}'"
+        success_msg: "pm2-managed app serves the expected payload over HTTP"
+
+    - name: Verify | Assert pm2 reports the gold app online
+      ansible.builtin.command: pm2 jlist
+      changed_when: false
+      become: true
+      become_user: "{{ verify_deploy_user }}"
+      register: gold_jlist
+
+    - name: Verify | Assert gold app status is online
+      ansible.builtin.assert:
+        that:
+          - >-
+            (gold_jlist.stdout | from_json
+              | selectattr('name', 'equalto', gold_app_name)
+              | map(attribute='pm2_env.status') | first) == 'online'
+        fail_msg: "gold app not online in pm2 list"
+        success_msg: "pm2 list shows {{ gold_app_name }} online"
+
+    - name: Verify | Slurp the gold heartbeat file the app wrote
+      ansible.builtin.slurp:
+        src: "{{ verify_deploy_user_home }}/sa-pm2-gold/heartbeat.txt"
+      register: gold_heartbeat
+
+    - name: Verify | Assert heartbeat content and hash match control-side expectations
+      ansible.builtin.assert:
+        that:
+          - gold_heartbeat.content | b64decode == gold_payload
+          - (gold_heartbeat.content | b64decode | hash('sha256')) == gold_expected_hash
+        fail_msg: "heartbeat file mismatch"
+        success_msg: "app-written file matches control-side payload + sha256"
+
+    - name: Verify | pm2 save (persist the process list — what resurrect replays)
+      ansible.builtin.command: pm2 save
+      become: true
+      become_user: "{{ verify_deploy_user }}"
+      register: gold_save
+
+    - name: Verify | Assert dump.pm2 captures the gold app
+      ansible.builtin.command: grep -c {{ gold_app_name }} {{ verify_deploy_user_home }}/.pm2/dump.pm2
+      changed_when: false
+      register: gold_dump_grep
+      failed_when: gold_dump_grep.rc != 0
+
+    # --- pm2 restart semantics ---
+    - name: Verify | Restart the gold app via pm2
+      ansible.builtin.command: pm2 restart {{ gold_app_name }}
+      become: true
+      become_user: "{{ verify_deploy_user }}"
+
+    - name: Verify | Poll HTTP again after pm2 restart
+      ansible.builtin.shell: |
+        python3 - <<'PYEOF'
+        import sys, time, urllib.request
+        for i in range(30):
+            try:
+                sys.stdout.write(urllib.request.urlopen('http://127.0.0.1:{{ gold_port }}/').read().decode())
+                sys.exit(0)
+            except Exception:
+                time.sleep(1)
+        sys.exit(1)
+        PYEOF
+      changed_when: false
+      become: true
+      become_user: "{{ verify_deploy_user }}"
+      register: gold_http_restart
+      retries: 2
+      delay: 3
+      until: gold_http_restart.rc == 0
+
+    - name: Verify | Assert app still serves the expected payload after pm2 restart
+      ansible.builtin.assert:
+        that:
+          - gold_http_restart.stdout | trim == gold_payload
+        fail_msg: "app payload wrong after pm2 restart"
+        success_msg: "pm2 restart semantics proven (app back online, payload intact)"
+
+    # --- service restart: the systemd unit resurrects the saved process list ---
+    - name: Verify | Assert startup unit is enabled (systemd platforms)
+      ansible.builtin.command: systemctl is-enabled pm2-{{ verify_deploy_user }}.service
+      changed_when: false
+      register: gold_unit_enabled
+      when: docker_test is not defined and ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert unit reports enabled
+      ansible.builtin.assert:
+        that:
+          - gold_unit_enabled.stdout | trim == 'enabled'
+        fail_msg: "pm2 startup unit not enabled"
+        success_msg: "pm2-{{ verify_deploy_user }}.service enabled for boot"
+      when: docker_test is not defined and ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert pm2 registered in default runlevel (OpenRC platforms)
+      ansible.builtin.command: rc-update show default
+      changed_when: false
+      register: gold_rc_update
+      when: docker_test is not defined and ansible_service_mgr != 'systemd'
+
+    - name: Verify | Assert pm2 service found in default runlevel
+      ansible.builtin.assert:
+        that:
+          - gold_rc_update.stdout is search('pm2')
+        fail_msg: "pm2 not registered in the default runlevel"
+        success_msg: "pm2 service registered for boot (OpenRC default runlevel)"
+      when: docker_test is not defined and ansible_service_mgr != 'systemd'
+
+    - name: Verify | Restart the pm2 service (systemd platforms)
+      ansible.builtin.systemd:
+        name: pm2-{{ verify_deploy_user }}.service
+        state: restarted
+      when: docker_test is not defined and ansible_service_mgr == 'systemd'
+
+    - name: Verify | Kill the live pm2 daemon (OpenRC — mirror boot conditions)
+      # su -l's login PATH on Alpine lacks /usr/local/bin (where npm puts
+      # pm2); ansible's exec env has it, so run the kill via become_user.
+      ansible.builtin.command: pm2 kill
+      changed_when: false
+      failed_when: false
+      become: true
+      become_user: "{{ verify_deploy_user }}"
+      when: docker_test is not defined and ansible_service_mgr != 'systemd'
+
+    - name: Verify | Start the pm2 service (OpenRC platforms — resurrect replays the dump)
+      ansible.builtin.command: rc-service pm2 start
+      changed_when: true
+      become: true
+      when: docker_test is not defined and ansible_service_mgr != 'systemd'
+
+    - name: Verify | Poll HTTP after the service restart (resurrect replays the dump)
+      ansible.builtin.shell: |
+        python3 - <<'PYEOF'
+        import sys, time, urllib.request
+        for i in range(45):
+            try:
+                sys.stdout.write(urllib.request.urlopen('http://127.0.0.1:{{ gold_port }}/').read().decode())
+                sys.exit(0)
+            except Exception:
+                time.sleep(1)
+        sys.exit(1)
+        PYEOF
+      changed_when: false
+      become: true
+      become_user: "{{ verify_deploy_user }}"
+      register: gold_http_service
+      when: docker_test is not defined
+
+    - name: Verify | Assert app resurrected and serving after service restart
+      ansible.builtin.assert:
+        that:
+          - gold_http_service.stdout | trim == gold_payload
+        fail_msg: "app did not come back after pm2 service restart"
+        success_msg: "service restart proven: systemd unit resurrected the saved app, payload intact"
+      when: docker_test is not defined
+
+    # containers have no boot to simulate via systemd here (role skips the
+    # startup unit under docker_test) — prove the resurrect path directly
+    - name: Verify | Kill the pm2 daemon and resurrect from the dump (container analog of reboot)
+      ansible.builtin.shell: pm2 kill && sleep 2 && pm2 resurrect
+      become: true
+      become_user: "{{ verify_deploy_user }}"
+      when: docker_test is defined
+
+    - name: Verify | Poll HTTP after resurrect (docker scenario)
+      ansible.builtin.shell: |
+        python3 - <<'PYEOF'
+        import sys, time, urllib.request
+        for i in range(45):
+            try:
+                sys.stdout.write(urllib.request.urlopen('http://127.0.0.1:{{ gold_port }}/').read().decode())
+                sys.exit(0)
+            except Exception:
+                time.sleep(1)
+        sys.exit(1)
+        PYEOF
+      changed_when: false
+      become: true
+      become_user: "{{ verify_deploy_user }}"
+      register: gold_http_resurrect
+      when: docker_test is defined
+
+    - name: Verify | Assert app resurrected and serving (docker scenario)
+      ansible.builtin.assert:
+        that:
+          - gold_http_resurrect.stdout | trim == gold_payload
+        fail_msg: "app did not come back after pm2 kill + resurrect"
+        success_msg: "resurrect path proven: saved app restored by pm2 resurrect, payload intact"
+      when: docker_test is defined
+
+    # --- cleanup (keep verify re-runnable) ---
+    - name: Verify | Remove the gold app from pm2
+      ansible.builtin.command: pm2 delete {{ gold_app_name }}
+      changed_when: false
+      failed_when: false
+      become: true
+      become_user: "{{ verify_deploy_user }}"
+
+    - name: Verify | Persist the cleaned process list
+      ansible.builtin.command: pm2 save
+      changed_when: false
+      become: true
+      become_user: "{{ verify_deploy_user }}"

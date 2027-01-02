@@ -1,177 +1,156 @@
-# sa-node 1.9.0
 ---
-  - name: NodeJS | Check if is present
-    command: test -x /usr/bin/node
-    when: ansible_system == "Linux"
-    ignore_errors: yes
-    register: node_present
-    changed_when: False
-    tags:
-        -nodejs
-        -setup
+# sa-pm2 — optional Node.js runtime provisioning (needed to have npm, which
+# installs pm2). Ported from the sa-node house installer (modern NodeSource
+# shape): the legacy file only knew the pre-2019 apt layout, which is dead —
+#   - NodeSource key URL is now nodesource-repo.gpg.key, dearmored into
+#     /usr/share/keyrings/nodesource.gpg
+#   - apt suite is nodistro for ALL distros (legacy per-release suite 404s)
+#   - the legacy apt preference "Pin: release o=Node Source" matches nothing;
+#     modern setup pins by origin deb.nodesource.com
+# EL and Alpine paths added so the role works on the full matrix
+# (legacy shipped an apt-only installer with trusty/xenial meta).
+- name: NodeJS | Detect node family from nodejs_version
+  ansible.builtin.set_fact:
+    nodejs_family_major: "{{ nodejs_version.split('.')[0] | lower }}"
+    nodejs_family: "{{ nodejs_version.split('.')[0] | lower }}.x"
+    nodejs_exact_version: "{{ nodejs_version is match('^[0-9]+\\.[0-9]+\\.[0-9]+$') }}"
 
-  - name: NodeJS | package dependencies
-    apt:
-      name:
-         - git
-         - curl
-      state: present
-    retries: 3
-    register: result
-    until: result is not failed
-    become: yes
-    tags:
+- name: NodeJS | Check nodejs_version variable is a supported family
+  ansible.builtin.assert:
+    that:
+      - nodejs_family_major | int in nodejs_supported_majors
+    fail_msg: >-
+      nodejs_version '{{ nodejs_version }}' is not a supported major family
+      (supported: {{ nodejs_supported_majors | join(', ') }}; use '<major>.x'
+      or an exact 'M.m.p' version).
+
+# --- Debian / Ubuntu (NodeSource apt repo) ---
+- name: NodeJS | Install package dependencies (Debian family)
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - curl
+      - gpg
+    state: present
+    update_cache: true
+    cache_valid_time: 86400
+  retries: 5
+  delay: 30
+  register: result
+  until: result is not failed
+  become: true
+  when: ansible_os_family == "Debian"
+
+- name: NodeJS | Import the NodeSource GPG key into apt keyring
+  ansible.builtin.get_url:
+    url: https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key
+    dest: /tmp/nodesource.asc
+    mode: "0644"
+  retries: 3
+  register: result
+  until: result is not failed
+  become: true
+  when: ansible_os_family == "Debian"
+
+- name: NodeJS | Dearmor the NodeSource key
+  ansible.builtin.command:
+    cmd: gpg --dearmor -o /usr/share/keyrings/nodesource.gpg /tmp/nodesource.asc
+    creates: /usr/share/keyrings/nodesource.gpg
+  become: true
+  when: ansible_os_family == "Debian"
+
+- name: NodeJS | Add NodeSource deb repository (major family {{ nodejs_family }})
+  ansible.builtin.apt_repository:
+    repo: >-
+      deb [signed-by=/usr/share/keyrings/nodesource.gpg]
+      https://deb.nodesource.com/node_{{ nodejs_family }} nodistro main
+    filename: nodesource
+    state: present
+  become: true
+  when: ansible_os_family == "Debian"
+
+- name: NodeJS | Add NodeSource repository preferences
+  ansible.builtin.template:
+    src: "{{ role_dir }}/templates/nodejs/deb_nodesource_com_node.pref.j2"
+    dest: /etc/apt/preferences.d/deb_nodesource_com_node.pref
+    mode: "0644"
+  become: true
+  when: ansible_os_family == "Debian"
+
+- name: NodeJS | Install Node.js from NodeSource (family {{ nodejs_family }})
+  ansible.builtin.apt:
+    name: nodejs
+    state: present
+  retries: 3
+  register: result
+  until: result is not failed
+  become: true
+  when: ansible_os_family == "Debian" and not nodejs_exact_version
+
+- name: NodeJS | Install exact Node.js version (Debian family)
+  ansible.builtin.apt:
+    name: "nodejs={{ nodejs_version }}-1nodesource1"
+    state: present
+    force: true
+  retries: 3
+  register: result
+  until: result is not failed
+  become: true
+  when: ansible_os_family == "Debian" and nodejs_exact_version
+
+# --- EL (NodeSource rpm repo) ---
+- name: NodeJS | Add NodeSource rpm repository (major family {{ nodejs_family }})
+  ansible.builtin.template:
+    src: "{{ role_dir }}/templates/nodesource-nodejs.repo.j2"
+    dest: /etc/yum.repos.d/nodesource-nodejs.repo
+    mode: "0644"
+  become: true
+  when: ansible_os_family == "RedHat"
+
+- name: NodeJS | Install Node.js from NodeSource rpm repo (family {{ nodejs_family }})
+  ansible.builtin.package:
+    name: nodejs
+    state: present
+  retries: 3
+  register: result
+  until: result is not failed
+  become: true
+  when: ansible_os_family == "RedHat"
+
+# --- Alpine (main repo packages; repo-tracked, version = Alpine's shipped Node) ---
+- name: NodeJS | Install nodejs and npm from Alpine main repo
+  ansible.builtin.package:
+    name:
       - nodejs
-      - setup
+      - npm
+    state: present
+    update_cache: true
+  retries: 3
+  register: result
+  until: result is not failed
+  become: true
+  when: ansible_os_family == "Alpine"
 
-  - name: Detect node family
-    set_fact:
-        nodejs_family_major: "{{  nodejs_version.split('.')[0] | lower }}"
-        nodejs_family: "{{  nodejs_version.split('.')[0] | lower }}.x"
-        nodejs_exact_version: false
+- name: NodeJS | Check npm is present
+  ansible.builtin.command: npm --version
+  changed_when: false
+  register: npm_present
+  failed_when: false
 
-  - name: Detect node family for 0.10 0.12
-    set_fact:
-        nodejs_family: "{{  nodejs_version }}"
-    when: nodejs_version in ["0.12", "0.10" ]
+- name: NodeJS | Assert npm is installed
+  ansible.builtin.assert:
+    that:
+      - npm_present.rc == 0
+    fail_msg: "npm is not available (nodejs on Debian/EL bundles it; on Alpine it is installed explicitly)"
 
-  - name: Detect exact version
-    set_fact:
-        nodejs_exact_version: true
-    when:
-        nodejs_version not in ["0.10", "0.12", "4.x", "5.x", "6.x", "7.x", "8.x", "9.x", "10.x", "11.x", "12.x"]
-
-  - name: NodeJS | Check nodejs_version variable
-    assert:
-      that: nodejs_family_major in [ "0", "4", "5", "6", "7", "8", "9", "10", "11", "12" ]
-    when: node_present is failed
-    tags:
-       -nodejs
-       -setup
-
-# [VS] 2016-09-15 Chore caused by https://github.com/nodesource/distributions/issues/354
-  - name: NodeJS | Import the NodeSource GPG key into apt
-    apt_key:
-      url: https://deb.nodesource.com/gpgkey/nodesource.gpg.key
-      state: present
-      validate_certs: no
-#    shell: curl -s https://deb.nodesource.com/gpgkey/nodesource.gpg.key | apt-key add -
-    retries: 3
-    register: result
-    until: result is not failed
-    become: yes
-    when: node_present is failed
-    tags:
-       -nodejs
-       -setup
-
-  - name: NodeJS | Add NodeSource deb repository
-    apt_repository: repo='deb https://deb.nodesource.com/node_{{ nodejs_family }} {{ ansible_distribution_release }} main' state=present
-    become: yes
-    when: node_present is failed
-    tags:
-      -nodejs
-      -setup
-
-
-  - name: NodeJS | Add NodeSource deb-src repository
-    apt_repository: repo='deb-src https://deb.nodesource.com/node_{{ nodejs_family }} {{ ansible_distribution_release }} main' state=present
-    become: yes
-    when: node_present is failed
-    tags:
-      -nodejs
-      -setup
-
-
-  - name: NodeJS | Add NodeSource repository preferences
-    template:
-      src: "{{ role_dir }}/templates/nodejs/deb_nodesource_com_node.pref.j2"
-      dest: /etc/apt/preferences.d/deb_nodesource_com_node.pref
-    become: yes
-    when: node_present is failed
-    tags:
-       -nodejs
-       -setup
-
-  - name: NodeJS | Install versioned Node.js 0.10 0.12 family
-    apt: pkg="nodejs={{ nodejs_version }}.*" state=present update_cache=yes
-    become: yes
-    when: nodejs_version in [ "0.10", "0.12" ]  and node_present is failed
-    tags:
-       -nodejs
-       -setup
-
-  - name: NodeJS | Install default Node.js 4.x 5.x 6.X 7.X 8.X 9.X 10.X 11.X 12.X family
-    apt:
-      name: nodejs
-      state: present
-      update_cache: yes
-    retries: 3
-    register: result
-    until: result is not failed
-    become: yes
-    when: nodejs_version not in [ "0.10", "0.12" ]  and node_present is failed and not nodejs_exact_version
-    tags:
-       -nodejs
-       -setup
-
-  - name: NodeJS | Install specific nodejs={{ nodejs_version }}-1nodesource1 from 4.x 5.x 6.X 7.X 8.X 9.X 10.X 11.X 12.X family
-    apt:
-      name: "nodejs={{ nodejs_version }}-1nodesource1"
-      state: present
-      update_cache: yes
-    retries: 3
-    register: result
-    until: result is not failed
-    become: yes
-    when: nodejs_version not in [ "0.10", "0.12" ]  and node_present is failed and nodejs_exact_version
-    tags:
-       -nodejs
-       -setup
-
-  - name: NodeJS | Check if npm is present
-    command: test -x /usr/bin/npm
-    ignore_errors: yes
-    register: npm_present
-    changed_when: False
-    tags:
-        -nodejs
-        -setup
-
-  - name: NodeJS | Install default npm 6.X 7.X ... 12.X family
-    apt:
-      name: npm
-      state: present
-      update_cache: yes
-    retries: 3
-    register: result
-    until: result is not failed
-    become: yes
-    when: npm_present is failed
-    tags:
-       -nodejs
-       -setup
-
-  - name: NodeJS | Self update npm to most recent one
-    shell: npm install -g npm
-    when: node_present is failed and option_install_default_packages | default(False)
-    become: yes
-    tags:
-       -nodejs
-       -setup
-       -skip_ansible_lint
-
-  - name: NodeJS | Install gulp, bower, grunt, grunt-cli tools tool
-    shell: "npm install -g {{ item }}"
-    when: node_present is failed and option_install_default_packages | default(False)
-    with_items:
-      - gulp
-      - bower
-      - grunt
-      - grunt-cli
-      - david
-    become: yes
-    tags:
-       -nodejs
-       -setup
-       -skip_ansible_lint
+# Legacy kept a global-tools list (gulp/bower/grunt/david + npm self-update).
+# bower and david are dead projects; npm no longer needs self-updating
+# (NodeSource bundles a current npm). The flag stays, list modernized.
+- name: NodeJS | Install global npm tools ({{ nodejs_global_packages | join(', ') }})
+  community.general.npm:
+    name: "{{ item }}"
+    global: true
+    state: present
+  loop: "{{ nodejs_global_packages }}"
+  become: true
+  when: option_install_default_packages | default(False) | bool
