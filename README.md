@@ -149,6 +149,14 @@ Migration notes (2026-12 boilerplate upgrade)
   Actions + the molecule docker scenario (Ubuntu containers, safe
   cgroup-v2 recipe).
 
+## Migration notes
+
+### From 1.0.0
+
+If you migrate from 1.0.0, grep your playbooks for the variables below — setting any of them now has no effect.
+
+- `option_integrate_w_bash`, `option_integrate_w_zsh`, `option_nodejs_link_globally` — removed. Never read by any task, so setting them had no effect; use the `sa-node-nvm` role instead.
+
 Copyright and license
 ---------------------
 
